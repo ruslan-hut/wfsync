@@ -244,8 +244,8 @@ func (s *MySql) OrderSearchStatus(statusId int) ([]*entity.CheckoutParams, error
 		}
 
 		// client data
-		taxErr := client.ParseTaxId(s.nipId, customField)
-		s.logTaxId(order.OrderId, customField, client.TaxId, taxErr)
+		taxFound, taxErr := client.ParseTaxId(s.nipId, customField)
+		s.logTaxId(order.OrderId, customField, client.TaxId, taxFound, taxErr)
 		client.Name = firstName + " " + lastName
 		order.ClientDetails = &client
 		// order summary
@@ -319,8 +319,8 @@ func (s *MySql) OrderSearchId(orderId int64) (*entity.CheckoutParams, error) {
 		}
 
 		// client data
-		taxErr := client.ParseTaxId(s.nipId, customField)
-		s.logTaxId(order.OrderId, customField, client.TaxId, taxErr)
+		taxFound, taxErr := client.ParseTaxId(s.nipId, customField)
+		s.logTaxId(order.OrderId, customField, client.TaxId, taxFound, taxErr)
 		client.Name = firstName + " " + lastName
 		order.ClientDetails = &client
 		// order summary
@@ -340,8 +340,9 @@ func (s *MySql) OrderSearchId(orderId int64) (*entity.CheckoutParams, error) {
 // It flags the cases the invoice flow would otherwise swallow silently: a blob
 // that carried data but yielded no tax id (malformed JSON, or a custom_field_nip
 // key that doesn't match the order's structure). OpenCart's empty markers
-// ("", "[]", "{}") are ignored so retail orders don't produce noise.
-func (s *MySql) logTaxId(orderId, customField, taxId string, err error) {
+// ("", "[]", "{}") and a present-but-empty NIP key ({"account":{"2":""}}, the
+// unfilled field on a retail order) are not warned about.
+func (s *MySql) logTaxId(orderId, customField, taxId string, found bool, err error) {
 	if s.log == nil {
 		return
 	}
@@ -361,6 +362,11 @@ func (s *MySql) logTaxId(orderId, customField, taxId string, err error) {
 			slog.String("nip_field", s.nipId),
 			slog.String("custom_field", customField),
 			sl.Err(err))
+		return
+	}
+	if found {
+		s.log.Debug("order has empty tax id field",
+			slog.String("order_id", orderId))
 		return
 	}
 	s.log.Warn("order custom_field has data but no tax id extracted",

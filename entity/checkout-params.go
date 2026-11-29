@@ -326,25 +326,27 @@ func (c *ClientDetails) NormalizeZipCode() string {
 }
 
 // ParseTaxId extracts a tax ID from a JSON-formatted string based on the given field ID and assigns it to the ClientDetails.
-// Returns an error if the provided raw data is invalid JSON or the extraction fails.
+// found reports whether the field key was present: OpenCart stores an unfilled NIP field as an empty
+// string, so found with an empty TaxId is a regular order without NIP, not a parsing problem.
+// Returns an error if the provided raw data is invalid JSON.
 // Supports flat and nested formats:
 //
 //	flat:   {"2":"DE362155758"}
 //	nested: {"account":{"2":"Lu36712803"}}
-func (c *ClientDetails) ParseTaxId(fieldId, raw string) error {
+func (c *ClientDetails) ParseTaxId(fieldId, raw string) (found bool, err error) {
 	if fieldId == "" || raw == "" {
-		return nil
+		return false, nil
 	}
 	var data map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &data); err != nil {
-		return err
+		return false, err
 	}
 	// flat: field ID is a top-level key with a string value
 	if val, ok := data[fieldId]; ok {
 		var s string
 		if json.Unmarshal(val, &s) == nil {
 			c.TaxId = s
-			return nil
+			return true, nil
 		}
 	}
 	// nested: field ID is inside a nested object (e.g. {"account":{"2":"..."}})
@@ -353,11 +355,11 @@ func (c *ClientDetails) ParseTaxId(fieldId, raw string) error {
 		if json.Unmarshal(val, &nested) == nil {
 			if s, ok := nested[fieldId]; ok {
 				c.TaxId = s
-				return nil
+				return true, nil
 			}
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func NewFromCheckoutSession(sess *stripe.CheckoutSession) *CheckoutParams {
