@@ -17,3 +17,10 @@ func (s *StripeClient) parseErr(err error) error {
 	}
 	return err
 }
+
+// isUnexpectedState reports Stripe's payment_intent_unexpected_state: the intent is not in
+// a state the operation accepts, e.g. capturing one that is already captured.
+func isUnexpectedState(err error) bool {
+	var stripeErr *stripe.Error
+	return errors.As(err, &stripeErr) && stripeErr.Code == stripe.ErrorCodePaymentIntentUnexpectedState
+}

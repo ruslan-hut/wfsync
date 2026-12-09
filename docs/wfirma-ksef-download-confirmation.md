@@ -33,8 +33,8 @@ the "Zezwól na wybór typu dokumentu przy drukowaniu faktury offline" account s
 ## Fix
 
 Before downloading, `DownloadInvoice` polls `invoices/get/{id}` and waits until the invoice
-is KSeF-processed (a KSeF number / registration date is assigned, or `ksef_status` is `ok`),
-then downloads the full invoice.
+is sent to KSeF (a KSeF number or registration date is assigned, or `ksef_status` is `ok`),
+then downloads.
 
 Behavior:
 
@@ -51,23 +51,34 @@ KSeF field names in the `invoices/get` response are matched loosely (any key con
 processed by KSeF; waiting before download`) is emitted when the gate waits, which can be
 used to confirm detection against live responses.
 
-This gate does not rule confirmations out. `ksef_registration_date` is set when the invoice
-is sent, so the gate reads it as processed at once. Waiting for `ksef_acquisition_timestamp`
-does not work either: history shows full files for most foreign buyers well before it, and
-confirmations for Polish and Slovak buyers until it (up to about 10 minutes; why these two
-differ is unknown).
+The gate goes on once the invoice is **sent** (`ksef_registration_date` set,
+`ksef_annotation` `DI`, or `ksef_status` ok): it does not wait for the KSeF number, which
+takes minutes. These flows keep whatever file they get.
 
-## The B2B portal: checking the file
+## The B2B portal: KSeF number first
 
-`DownloadFinalInvoice`, used by `POST /v1/b2b/invoice`, checks the downloaded file. A
-confirmation is deleted and the request answers `503` with `Retry-After` and
-`invoice file not ready`. Asking again is safe: the request finds the registered invoice by
-`id_external` and creates no duplicate. Comex repeats it by itself.
+`POST /v1/b2b/invoice` must hand the portal the full invoice. On production every full
+invoice was downloaded with `ksef_reference_number` set; with only
+`ksef_registration_date` and `ksef_annotation: DI` wFirma returned the confirmation
+(e.g. PL-854, faktura 627243156: 11:19 DI → confirmation, 11:25 number → invoice).
 
-The text is in encrypted streams, so the check reads the unencrypted PDF structure: exactly
-one page and three images. On 88 stored files this separated all 26 confirmations from 62
-invoices (2 or 4 images). If wFirma changes the layout, a confirmation passes as an invoice,
-as it did before this check. Every other flow keeps `DownloadInvoice` and is not checked.
+`DownloadFinalInvoice` therefore reads `invoices/get/{id}` once and, without a KSeF
+number, downloads nothing: the request answers `503` with `Retry-After` and
+`invoice file not ready` (the contract comex retries on). There is no wait budget here.
+Proformas and drafts (`*_draft`, never sent to KSeF) and invoices without KSeF fields are
+downloaded at once. A confirmation that still comes back is caught on the file — exactly
+one page and three images (on 88 stored files this separated all 26 confirmations from 62
+invoices) — deleted, and answered the same way.
+
+The portal asks again every 90 s. A repeat for an invoice the local copy
+(`wfirma_invoice`) already holds — every part, totals matching the order — skips
+registration entirely (contractor sync, VIES, `invoices/find`) and goes straight to the
+KSeF check (`RegisteredInvoice`). Anything less goes through `RegisterInvoice`, which
+consults wFirma, resumes a part-way split and flags duplicates.
+
+Log lines: `KSeF state before download` carries `state` (`none`, `pending`, `sent`,
+`numbered`) and `ready` (= numbered); `no KSeF number yet, invoice file not downloaded`
+marks a fast 503.
 
 ## Alternative (non-code) remedy
 
@@ -85,8 +96,10 @@ wfirma:
 ## Code
 
 - `internal/wfirma/invoice.go` — `waitForKSefProcessed`, `ksefReadiness`,
-  `classifyKSefFields`, `rawJSONString`, and the gate call at the top of `DownloadInvoice`
+  `classifyKSefFields`, `DownloadFinalInvoice`, `RegisteredInvoice`
 - `internal/config/config.go` — `WfirmaConfig.KSefDownloadWaitSeconds`
-- `internal/wfirma/invoice_test.go` — `TestClassifyKSefFields`, `TestRawJSONString`
+- `internal/wfirma/invoice_test.go` — `TestClassifyKSefFields`, `TestDownloadFinalInvoiceNeedsKSefNumber`
+- `internal/wfirma/invoice-guard_test.go` — `TestRegisteredInvoice`
+- `impl/core/b2b-invoice_test.go` — `TestB2BCreateInvoiceRepeat`
 
 See also: [wFirma KSeF Draft Fallback](wfirma-ksef-draft-fallback.md).

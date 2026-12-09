@@ -189,6 +189,11 @@ POST /v1/st/capture/{id}
 
 Only `total` is used for capture amount; other fields are validated but ignored.
 
+A PaymentIntent with `capture_method=automatic` is charged on confirmation, and Stripe
+refuses its capture with `payment_intent_unexpected_state`. When the intent is then
+`succeeded`, the capture answers as a success (the payment is the amount Stripe received);
+any other state stays an error.
+
 #### Example Request (Full Capture)
 
 ```bash

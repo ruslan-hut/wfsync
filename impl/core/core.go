@@ -35,6 +35,7 @@ type InvoiceService interface {
 	DownloadFinalInvoice(ctx context.Context, invoiceID string) (string, *entity.FileMeta, error)
 	RegisterInvoice(ctx context.Context, params *entity.CheckoutParams) (*entity.Payment, error)
 	RegisterProforma(ctx context.Context, params *entity.CheckoutParams) (*entity.Payment, error)
+	RegisteredInvoice(params *entity.CheckoutParams) (*entity.Payment, error)
 	DeleteProforma(ctx context.Context, invoiceID string) error
 	SyncFromRemote(ctx context.Context, from, to string) (*entity.SyncResult, error)
 	SyncToRemote(ctx context.Context, from, to string) (*entity.SyncResult, error)
@@ -523,18 +524,22 @@ func (c *Core) registerInvoice(ctx context.Context, params *entity.CheckoutParam
 		}
 	}
 
-	fileName, link, err := c.fetchInvoice(ctx, params.InvoiceFile, payment.Id, download)
-	if err != nil {
+	if err := c.attachFiles(ctx, payment, params.InvoiceFile, download); err != nil {
 		return nil, err
+	}
+	return payment, nil
+}
+
+// attachFiles fills in the file and link of the payment and of every split part,
+// downloading those not saved yet (fileName is the head's file when already saved).
+func (c *Core) attachFiles(ctx context.Context, payment *entity.Payment, fileName string, download invoiceDownloader) error {
+	fileName, link, err := c.fetchInvoice(ctx, fileName, payment.Id, download)
+	if err != nil {
+		return err
 	}
 	payment.Link = link
 	payment.InvoiceFile = fileName
-
-	if err := c.fetchParts(ctx, payment, download); err != nil {
-		return nil, err
-	}
-
-	return payment, nil
+	return c.fetchParts(ctx, payment, download)
 }
 
 // downloadParts fetches the PDF for every additional split part on the payment.
@@ -737,7 +742,24 @@ func (c *Core) B2BCreateInvoice(ctx context.Context, order *entity.B2BOrder) (*e
 	}
 	// The portal keeps and shows the file it gets, so it must not get a transaction
 	// confirmation: it hears entity.ErrInvoiceFileNotReady and asks again instead.
-	return c.registerInvoice(ctx, params, c.inv.DownloadFinalInvoice)
+	//
+	// It asks every 90 s until KSeF numbers the invoice, so an invoice the local copy
+	// already holds goes straight to the file.
+	payment, err := c.inv.RegisteredInvoice(params)
+	if err != nil {
+		c.log.With(slog.String("order_id", params.OrderId), sl.Err(err)).Warn("local invoice lookup")
+	}
+	if payment == nil {
+		return c.registerInvoice(ctx, params, c.inv.DownloadFinalInvoice)
+	}
+	c.log.With(
+		slog.String("order_id", params.OrderId),
+		slog.String("invoice_id", payment.Id),
+	).Debug("invoice already registered, fetching file")
+	if err := c.attachFiles(ctx, payment, params.InvoiceFile, c.inv.DownloadFinalInvoice); err != nil {
+		return nil, err
+	}
+	return payment, nil
 }
 
 // validateB2BTaxId rejects a malformed buyer VAT number with entity.ErrInvalidTaxId.

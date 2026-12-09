@@ -482,6 +482,18 @@ func (s *StripeClient) CaptureAmount(sessionId string, amount int64) (*entity.Pa
 	}
 
 	result, err := s.sc.PaymentIntents.Capture(params.PaymentId, captureParams)
+	if err != nil && isUnexpectedState(err) {
+		// An intent with capture_method automatic was charged on confirmation, so the
+		// capture the shop still sends is refused. The money is in: report a capture.
+		if pi, getErr := s.sc.PaymentIntents.Get(params.PaymentId, nil); getErr == nil &&
+			pi.Status == stripe.PaymentIntentStatusSucceeded {
+			log.With(
+				slog.String("capture_method", string(pi.CaptureMethod)),
+				slog.Int64("amount_received", pi.AmountReceived),
+			).Info("payment intent already captured, capture treated as success")
+			result, err = pi, nil
+		}
+	}
 	if err != nil {
 		err = s.parseErr(err)
 		// Return params so callers can log the order being captured (resolved from the

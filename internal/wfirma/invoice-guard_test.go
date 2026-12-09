@@ -435,3 +435,75 @@ func TestRegisterInvoiceLocalRecordStopsDuplicateWhenFindIsBlind(t *testing.T) {
 		t.Errorf("second call got invoice id %q, want %q", second.Id, first.Id)
 	}
 }
+
+// RegisteredInvoice answers from the local copy alone and only when it holds exactly the
+// parts of the order; anything else goes through RegisterInvoice.
+func TestRegisteredInvoice(t *testing.T) {
+	cases := []struct {
+		name      string
+		items     int
+		local     []*Invoice
+		wantId    string
+		wantParts int
+	}{
+		{"nothing registered", 3, nil, "", 0},
+		{"single faktura", 3, []*Invoice{{Id: "7", Type: "normal", Total: 300}}, "7", 0},
+		{"draft fallback counts as the faktura", 3, []*Invoice{{Id: "7", Type: "normal_draft", Total: 300}}, "7", 0},
+		{"proforma is not a faktura", 3, []*Invoice{{Id: "7", Type: "proforma", Total: 300}}, "", 0},
+		{"total differs from the order", 3, []*Invoice{{Id: "7", Type: "normal", Total: 200}}, "", 0},
+		{"split complete", splitItemCount, []*Invoice{
+			{Id: "12", Type: "normal", Total: 5000},
+			{Id: "11", Type: "normal", Total: 20000},
+		}, "11", 2},
+		{"split part-way", splitItemCount, []*Invoice{{Id: "11", Type: "normal", Total: 20000}}, "", 0},
+		{"more fakturas than parts", 3, []*Invoice{
+			{Id: "7", Type: "normal", Total: 300},
+			{Id: "8", Type: "normal", Total: 300},
+		}, "", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests int
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				mu.Lock()
+				requests++
+				mu.Unlock()
+			}))
+			t.Cleanup(srv.Close)
+			db := &guardTestDB{}
+			for _, inv := range tc.local {
+				inv.IdExternal = "18001"
+				_ = db.SaveInvoice(inv.Id, inv)
+			}
+			c := &Client{enabled: true, hc: srv.Client(), baseURL: srv.URL, db: db,
+				log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+			params := guardTestParams("18001", tc.items)
+			got, err := c.RegisteredInvoice(params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			if requests != 0 {
+				t.Errorf("wFirma requests = %d, want 0", requests)
+			}
+			mu.Unlock()
+			if tc.wantId == "" {
+				if got != nil {
+					t.Fatalf("got invoice %q, want none", got.Id)
+				}
+				return
+			}
+			if got == nil || got.Id != tc.wantId {
+				t.Fatalf("got %+v, want invoice %q", got, tc.wantId)
+			}
+			if len(got.Parts) != tc.wantParts {
+				t.Errorf("parts = %d, want %d", len(got.Parts), tc.wantParts)
+			}
+			if params.InvoiceId != tc.wantId {
+				t.Errorf("params.InvoiceId = %q, want %q", params.InvoiceId, tc.wantId)
+			}
+		})
+	}
+}

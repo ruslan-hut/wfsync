@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"wfsync/entity"
 )
 
@@ -176,50 +179,113 @@ func TestClassifyKSefFields(t *testing.T) {
 	}
 
 	cases := []struct {
-		name        string
-		fields      map[string]json.RawMessage
-		wantReady   bool
-		wantPending bool
+		name   string
+		fields map[string]json.RawMessage
+		want   ksefState
 	}{
 		{
-			name:      "non-ksef invoice (no ksef fields) downloads immediately",
-			fields:    fields(map[string]string{"id": "123", "fullnumber": "FV 1/2026", "total": "100"}),
-			wantReady: false, wantPending: false,
+			name:   "non-ksef invoice (no ksef fields)",
+			fields: fields(map[string]string{"id": "123", "fullnumber": "FV 1/2026", "total": "100"}),
+			want:   ksefNone,
 		},
 		{
-			name:      "processed: ksef reference number assigned",
-			fields:    fields(map[string]string{"id": "123", "ksef_reference_number": "5273103291-20260715-3D8A71800003-34", "ksef_status": "ok"}),
-			wantReady: true, wantPending: false,
+			name:   "ksef reference number assigned",
+			fields: fields(map[string]string{"id": "123", "ksef_reference_number": "5273103291-20260715-3D8A71800003-34", "ksef_annotation": ""}),
+			want:   ksefNumbered,
 		},
 		{
-			name:      "processed: only registration date present",
-			fields:    fields(map[string]string{"id": "123", "ksef_registration_date": "2026-07-15 08:45:07"}),
-			wantReady: true, wantPending: false,
+			name:   "sent: registration date and annotation DI, no number (PL-854 at 11:19)",
+			fields: fields(map[string]string{"id": "123", "ksef_registration_date": "2026-12-09 11:18:40", "ksef_annotation": "DI", "ksef_reference_number": ""}),
+			want:   ksefSent,
 		},
 		{
-			name:      "processed: status ok, no number yet parsed",
-			fields:    fields(map[string]string{"id": "123", "ksef_status": "ok", "ksef_reference_number": ""}),
-			wantReady: true, wantPending: false,
+			name:   "sent: only registration date present",
+			fields: fields(map[string]string{"id": "123", "ksef_registration_date": "2026-07-15 08:45:07"}),
+			want:   ksefSent,
 		},
 		{
-			name:      "proforma with empty ksef fields downloads immediately",
-			fields:    fields(map[string]string{"id": "123", "type": "proforma", "ksef_status": "", "ksef_reference_number": "", "ksef_registration_date": ""}),
-			wantReady: false, wantPending: false,
+			name:   "sent: status ok, no number",
+			fields: fields(map[string]string{"id": "123", "ksef_status": "ok", "ksef_reference_number": ""}),
+			want:   ksefSent,
 		},
 		{
-			name:        "pending: submitted, still processing",
-			fields:      fields(map[string]string{"id": "123", "ksef_status": "processing", "ksef_reference_number": "", "ksef_registration_date": ""}),
-			wantReady:   false,
-			wantPending: true,
+			name:   "proforma with empty ksef fields",
+			fields: fields(map[string]string{"id": "123", "type": "proforma", "ksef_status": "", "ksef_reference_number": "", "ksef_registration_date": ""}),
+			want:   ksefNone,
+		},
+		{
+			name:   "draft is never sent to KSeF",
+			fields: fields(map[string]string{"id": "123", "type": "normal_draft", "ksef_reference_number": "", "ksef_registration_date": ""}),
+			want:   ksefNone,
+		},
+		{
+			name:   "pending: nothing sent yet",
+			fields: fields(map[string]string{"id": "123", "type": "normal", "ksef_status": "processing", "ksef_reference_number": "", "ksef_registration_date": ""}),
+			want:   ksefPending,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ready, pending := classifyKSefFields(tc.fields)
-			if ready != tc.wantReady || pending != tc.wantPending {
-				t.Errorf("classifyKSefFields = (ready=%v, pending=%v), want (ready=%v, pending=%v)",
-					ready, pending, tc.wantReady, tc.wantPending)
+			if got := classifyKSefFields(tc.fields); got != tc.want {
+				t.Errorf("classifyKSefFields = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDownloadFinalInvoiceNeedsKSefNumber: without a KSeF number the B2B download answers
+// "not ready" at once — no wait budget, no download request — and downloads once numbered.
+func TestDownloadFinalInvoiceNeedsKSefNumber(t *testing.T) {
+	cases := []struct {
+		name          string
+		invoice       string
+		wantErr       error
+		wantDownloads int
+	}{
+		{"sent, no number: not ready, not downloaded",
+			`"type":"normal","ksef_registration_date":"2026-12-09 11:18:40","ksef_annotation":"DI","ksef_reference_number":""`,
+			entity.ErrInvoiceFileNotReady, 0},
+		{"pending: not ready, not downloaded",
+			`"type":"normal","ksef_registration_date":"","ksef_reference_number":""`,
+			entity.ErrInvoiceFileNotReady, 0},
+		{"numbered: downloaded",
+			`"type":"normal","ksef_registration_date":"2026-12-09 11:18:40","ksef_annotation":"","ksef_reference_number":"5273103291-20261209-3D8A71800003-34"`,
+			nil, 1},
+		{"draft: downloaded",
+			`"type":"normal_draft","ksef_registration_date":"","ksef_reference_number":""`,
+			nil, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			downloads := 0
+			c, _ := newLocalCopyClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/invoices/get/") {
+					_, _ = io.WriteString(w, `{"status":{"code":"OK"},"invoices":{"0":{"invoice":{"id":"123",`+tc.invoice+`}}}}`)
+					return
+				}
+				mu.Lock()
+				downloads++
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/pdf")
+				_, _ = w.Write(fakeWFirmaPDF(8, 4))
+			})
+			c.filePath = t.TempDir()
+			c.ksefDownloadWait = 30 * time.Second
+
+			start := time.Now()
+			_, _, err := c.DownloadFinalInvoice(context.Background(), "123")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Errorf("took %v, want no wait", elapsed)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if downloads != tc.wantDownloads {
+				t.Errorf("download requests = %d, want %d", downloads, tc.wantDownloads)
 			}
 		})
 	}

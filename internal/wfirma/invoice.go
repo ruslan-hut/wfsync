@@ -1140,6 +1140,65 @@ func (c *Client) findFakturasByExternalId(ctx context.Context, externalId string
 	return found, nil
 }
 
+// RegisteredInvoice returns the faktura set the local copy already holds for the order,
+// shaped like RegisterInvoice's result, without a single wFirma request. It returns nil
+// when the copy holds no faktura, only some parts, or parts whose totals do not match the
+// order: those go through RegisterInvoice, which also asks wFirma, resumes a part-way set
+// and flags duplicates. It exists so a client polling for the file of an issued invoice
+// skips the contractor sync, VIES and the slow invoices/find on every attempt.
+func (c *Client) RegisteredInvoice(params *entity.CheckoutParams) (*entity.Payment, error) {
+	if c.db == nil || params.ExternalRef() == "" {
+		return nil, nil
+	}
+	local, err := c.db.GetInvoicesByExternalId(params.ExternalRef())
+	if err != nil {
+		return nil, fmt.Errorf("find local invoices by external id %s: %w", params.ExternalRef(), err)
+	}
+	var found []existingFaktura
+	for _, inv := range local {
+		if inv == nil || inv.Id == "" || !isFakturaType(inv.Type) {
+			continue
+		}
+		found = append(found, existingFaktura{Id: inv.Id, Total: inv.Total, Number: inv.Number, Date: inv.Date})
+	}
+	return registeredPayment(params, found), nil
+}
+
+// registeredPayment matches the fakturas found for an order against the parts the order
+// splits into and builds the payment, or returns nil when they are not exactly those parts.
+func registeredPayment(params *entity.CheckoutParams, found []existingFaktura) *entity.Payment {
+	lines := make([]*ContentLine, 0, len(params.LineItems))
+	for _, li := range params.LineItems {
+		lines = append(lines, &ContentLine{Content: &Content{Price: float64(li.Price) / 100.0, Count: li.Qty}})
+	}
+	chunks := chunkContents(lines, maxInvoiceItems, softInvoiceLimit)
+	if len(found) != len(chunks) {
+		return nil
+	}
+	sortFakturasById(found)
+	parts := make([]*entity.Payment, 0, len(found))
+	for i, f := range found {
+		amount := contentsTotal(chunks[i])
+		if !sameAmount(f.Total, amount) {
+			return nil
+		}
+		parts = append(parts, &entity.Payment{
+			Amount:   int64(math.Round(amount * 100)),
+			Id:       f.Id,
+			OrderId:  params.OrderId,
+			Number:   f.Number,
+			Date:     f.Date,
+			Currency: strings.ToUpper(params.Currency),
+		})
+	}
+	head := *parts[0]
+	if len(parts) > 1 {
+		head.Parts = parts
+	}
+	params.InvoiceId = head.Id
+	return &head
+}
+
 // sortFakturasById orders fakturas numerically by id, i.e. in creation order (wFirma ids
 // are ascending integers).
 func sortFakturasById(found []existingFaktura) {
@@ -1337,11 +1396,21 @@ func isTransactionConfirmation(data []byte) bool {
 	return len(pdfPageRe.FindAll(data, 2)) == 1 && len(pdfImageRe.FindAll(data, 4)) == 3
 }
 
-// DownloadFinalInvoice saves the invoice PDF like DownloadInvoice, but refuses a transaction
-// confirmation: it deletes the file and returns entity.ErrInvoiceFileNotReady, so the caller
-// asks again later instead of keeping a document without line items.
+// DownloadFinalInvoice saves the invoice PDF only once it is the full invoice. Until KSeF
+// has assigned the invoice a number, wFirma renders a transaction confirmation, so the
+// state is checked first and nothing is downloaded: it returns entity.ErrInvoiceFileNotReady
+// at once, without the wait budget of DownloadInvoice, and the caller asks again later. A
+// confirmation that slips through anyway is caught on the file and deleted.
 func (c *Client) DownloadFinalInvoice(ctx context.Context, invoiceID string) (string, *entity.FileMeta, error) {
-	fileName, meta, err := c.DownloadInvoice(ctx, invoiceID)
+	if !c.enabled {
+		return "", nil, fmt.Errorf("wFirma is disabled")
+	}
+	log := c.log.With(slog.String("invoice_id", invoiceID))
+	if state := c.ksefReadiness(ctx, invoiceID); state == ksefPending || state == ksefSent {
+		log.With(slog.String("state", state.String())).Info("no KSeF number yet, invoice file not downloaded")
+		return "", nil, entity.ErrInvoiceFileNotReady
+	}
+	fileName, meta, err := c.downloadInvoiceFile(ctx, invoiceID)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1351,7 +1420,6 @@ func (c *Client) DownloadFinalInvoice(ctx context.Context, invoiceID string) (st
 		return "", nil, fmt.Errorf("read invoice file: %w", err)
 	}
 	if isTransactionConfirmation(data) {
-		log := c.log.With(slog.String("invoice_id", invoiceID))
 		if err := os.Remove(filePath); err != nil {
 			log.With(sl.Err(err)).Warn("remove transaction confirmation file")
 		}
@@ -1361,12 +1429,20 @@ func (c *Client) DownloadFinalInvoice(ctx context.Context, invoiceID string) (st
 	return fileName, meta, nil
 }
 
-// DownloadInvoice saves the invoice PDF. The file may be a transaction confirmation; use
+// DownloadInvoice saves the invoice PDF after waiting, within the configured budget, for
+// the invoice to be sent to KSeF. The file may be a transaction confirmation; use
 // DownloadFinalInvoice where that is not acceptable.
-func (c *Client) DownloadInvoice(ctx context.Context, invoiceID string) (fileName string, meta *entity.FileMeta, err error) {
+func (c *Client) DownloadInvoice(ctx context.Context, invoiceID string) (string, *entity.FileMeta, error) {
 	if !c.enabled {
 		return "", nil, fmt.Errorf("wFirma is disabled")
 	}
+	// See docs/wfirma-ksef-download-confirmation.md.
+	c.waitForKSefProcessed(ctx, invoiceID, c.log.With(slog.String("invoice_id", invoiceID)))
+	return c.downloadInvoiceFile(ctx, invoiceID)
+}
+
+// downloadInvoiceFile fetches invoices/download/{id} into the file store as is.
+func (c *Client) downloadInvoiceFile(ctx context.Context, invoiceID string) (fileName string, meta *entity.FileMeta, err error) {
 	log := c.log.With(slog.String("invoice_id", invoiceID))
 	defer func() {
 		if r := recover(); r != nil {
@@ -1376,12 +1452,6 @@ func (c *Client) DownloadInvoice(ctx context.Context, invoiceID string) (fileNam
 			err = fmt.Errorf("panic in DownloadInvoice: %v", r)
 		}
 	}()
-
-	// Wait for KSeF to finish processing before downloading. Until the invoice has an
-	// assigned KSeF number, wFirma can only render an interim "transaction confirmation"
-	// (a QR-only summary without line items), not the full invoice. See waitForKSefProcessed
-	// and docs/wfirma-ksef-download-confirmation.md.
-	c.waitForKSefProcessed(ctx, invoiceID, log)
 
 	payload := map[string]interface{}{
 		"api": map[string]interface{}{
@@ -1487,15 +1557,17 @@ const ksefDownloadPollInterval = 3 * time.Second
 // maxLoggedDownloadBody bounds how much of a non-PDF download response goes to the log.
 const maxLoggedDownloadBody = 4096
 
-// waitForKSefProcessed blocks until the invoice has been processed by KSeF (a KSeF number
-// is assigned) or the configured budget (c.ksefDownloadWait) elapses. It exists because a
-// KSeF-submitted invoice that is still processing can only be downloaded as an interim
-// "transaction confirmation" (a QR-only summary) rather than the full invoice PDF.
+// waitForKSefProcessed blocks until the invoice has been sent to KSeF or the configured
+// budget (c.ksefDownloadWait) elapses. It exists because a KSeF-submitted invoice that is
+// still processing can only be downloaded as an interim "transaction confirmation" (a
+// QR-only summary) rather than the full invoice PDF.
 //
 // It is deliberately fail-open and best-effort: any ambiguity (non-KSeF invoice, unreadable
 // state, budget exhausted, or the gate disabled) results in proceeding with the download, so
 // this can never do worse than the legacy immediate-download behavior. It only ever delays a
-// download that we can positively tell is still pending in KSeF.
+// download that we can positively tell is still pending in KSeF. A sent invoice without a
+// KSeF number is not waited for: the number takes minutes, and these flows keep the file
+// they get either way. DownloadFinalInvoice is the strict variant.
 func (c *Client) waitForKSefProcessed(ctx context.Context, invoiceID string, log *slog.Logger) {
 	if c.ksefDownloadWait <= 0 || invoiceID == "" {
 		return
@@ -1504,9 +1576,7 @@ func (c *Client) waitForKSefProcessed(ctx context.Context, invoiceID string, log
 	deadline := time.Now().Add(c.ksefDownloadWait)
 	waited := false
 	for {
-		ready, pending := c.ksefReadiness(ctx, invoiceID)
-		if ready || !pending {
-			// ready: processed; not-pending: not a KSeF invoice or state unknown → download now.
+		if c.ksefReadiness(ctx, invoiceID) != ksefPending {
 			if waited {
 				log.Debug("KSeF processing complete; proceeding with download")
 			}
@@ -1528,26 +1598,45 @@ func (c *Client) waitForKSefProcessed(ctx context.Context, invoiceID string, log
 	}
 }
 
-// ksefReadiness inspects invoices/get/{id} and reports whether the invoice is ready to
-// download as a full invoice.
-//
-//   - ready:   the invoice carries an assigned KSeF number (or a success status), so the
-//     full invoice PDF is available.
-//   - pending: the invoice is a KSeF document still being processed (has KSeF state but no
-//     number yet) — downloading now would yield the interim transaction confirmation.
-//
-// When the invoice has no KSeF fields at all (non-KSeF account/document) or the state cannot
-// be read, it returns ready=false, pending=false so the caller downloads immediately.
-//
-// Field names are matched loosely (any key containing "ksef") to stay robust to wFirma's
-// exact response shape: the KSeF number lives in a key like ksef_reference_number /
-// ksef_number, the status in ksef_status, and the processing time in ksef_registration_date.
-func (c *Client) ksefReadiness(ctx context.Context, invoiceID string) (ready, pending bool) {
+// ksefState is how far an invoice has got through KSeF, as invoices/get shows it.
+type ksefState int
+
+const (
+	// ksefNone: not a KSeF document (proforma, draft, non-KSeF account) or the state could
+	// not be read. Nothing to wait for.
+	ksefNone ksefState = iota
+	// ksefPending: a KSeF document not sent yet.
+	ksefPending
+	// ksefSent: sent to KSeF (ksef_registration_date, ksef_annotation "DI", or status ok)
+	// but no KSeF number yet. wFirma renders only the transaction confirmation until the
+	// number arrives.
+	ksefSent
+	// ksefNumbered: ksef_reference_number assigned. Every full invoice downloaded from
+	// production carried it.
+	ksefNumbered
+)
+
+func (s ksefState) String() string {
+	switch s {
+	case ksefPending:
+		return "pending"
+	case ksefSent:
+		return "sent"
+	case ksefNumbered:
+		return "numbered"
+	default:
+		return "none"
+	}
+}
+
+// ksefReadiness reads invoices/get/{id} and reports the invoice's KSeF state. A failed or
+// unreadable response reads as ksefNone so the caller downloads rather than stalls.
+func (c *Client) ksefReadiness(ctx context.Context, invoiceID string) ksefState {
 	log := c.log.With(slog.String("invoice_id", invoiceID))
 	res, err := c.request(ctx, "invoices", "get/"+invoiceID, map[string]interface{}{})
 	if err != nil {
 		log.With(sl.Err(err)).Warn("KSeF state request failed; downloading without waiting")
-		return false, false
+		return ksefNone
 	}
 
 	var probe struct {
@@ -1558,7 +1647,7 @@ func (c *Client) ksefReadiness(ctx context.Context, invoiceID string) (ready, pe
 	}
 	if err := json.Unmarshal(res, &probe); err != nil || probe.Status.Code != "OK" {
 		log.With(slog.String("status", probe.Status.Code)).Warn("KSeF state unreadable; downloading without waiting")
-		return false, false
+		return ksefNone
 	}
 
 	// Locate the single invoice object (the "invoices" map also carries a "parameters" entry).
@@ -1571,15 +1660,15 @@ func (c *Client) ksefReadiness(ctx context.Context, invoiceID string) (ready, pe
 	}
 	if fields == nil {
 		log.Warn("KSeF state missing from invoice response; downloading without waiting")
-		return false, false
+		return ksefNone
 	}
-	ready, pending = classifyKSefFields(fields)
+	state := classifyKSefFields(fields)
 	log.With(
 		slog.Any("ksef_fields", ksefFieldsForLog(fields)),
-		slog.Bool("ready", ready),
-		slog.Bool("pending", pending),
+		slog.String("state", state.String()),
+		slog.Bool("ready", state == ksefNumbered),
 	).Info("KSeF state before download")
-	return ready, pending
+	return state
 }
 
 // ksefFieldsForLog returns the ksef_* fields of an invoice so the readiness decision can
@@ -1594,20 +1683,19 @@ func ksefFieldsForLog(fields map[string]json.RawMessage) map[string]string {
 	return out
 }
 
-// classifyKSefFields inspects an invoice object's fields and reports its KSeF readiness.
-// It is the pure core of ksefReadiness (extracted for testing). Field names are matched
-// loosely (any key containing "ksef") to stay robust to wFirma's exact response shape.
-func classifyKSefFields(fields map[string]json.RawMessage) (ready, pending bool) {
-	// A proforma is never sent to KSeF, yet wFirma returns the same (empty) ksef_*
-	// fields on it — read as "still processing", every proforma part would sit out
-	// the whole wait budget before its download.
-	if rawJSONString(fields["type"]) == string(invoiceProforma) {
-		return false, false
+// classifyKSefFields is the pure core of ksefReadiness. Field names are matched loosely
+// (any key containing "ksef") to stay robust to wFirma's exact response shape.
+func classifyKSefFields(fields map[string]json.RawMessage) ksefState {
+	// Proformas and drafts are never sent to KSeF, yet wFirma returns the same (empty)
+	// ksef_* fields on them — read as pending, they would never be downloaded.
+	docType := rawJSONString(fields["type"])
+	if docType == string(invoiceProforma) || strings.HasSuffix(docType, "_draft") {
+		return ksefNone
 	}
 
 	hasKSef := false
-	numberAssigned := false
-	statusOK := false
+	numbered := false
+	sent := false
 	for key, raw := range fields {
 		lk := strings.ToLower(key)
 		if !strings.Contains(lk, "ksef") {
@@ -1619,28 +1707,29 @@ func classifyKSefFields(fields map[string]json.RawMessage) (ready, pending bool)
 			continue
 		}
 		switch {
+		case strings.Contains(lk, "number"), strings.Contains(lk, "numer"), strings.Contains(lk, "reference"):
+			numbered = true
 		case strings.Contains(lk, "status"):
-			// wFirma reports "ok" once the invoice is accepted by KSeF.
 			if strings.EqualFold(val, "ok") || strings.EqualFold(val, "accepted") {
-				statusOK = true
+				sent = true
 			}
-		case strings.Contains(lk, "number"), strings.Contains(lk, "numer"),
-			strings.Contains(lk, "reference"), strings.Contains(lk, "registration"):
-			// The KSeF number (ksef_reference_number) and registration date
-			// (ksef_registration_date) are only populated once KSeF accepts the invoice.
-			// Deliberately NOT matching a bare "date" — a submission/send date can be set
-			// while the invoice is still pending and must not read as processed.
-			numberAssigned = true
+		case strings.Contains(lk, "registration"), strings.Contains(lk, "annotation"):
+			// Set when the invoice is sent, minutes before the number. A bare "date" is
+			// deliberately not matched.
+			sent = true
 		}
 	}
 
-	if !hasKSef {
-		return false, false // non-KSeF invoice — nothing to wait for
+	switch {
+	case !hasKSef:
+		return ksefNone
+	case numbered:
+		return ksefNumbered
+	case sent:
+		return ksefSent
+	default:
+		return ksefPending
 	}
-	if numberAssigned || statusOK {
-		return true, false
-	}
-	return false, true // KSeF invoice, not processed yet
 }
 
 // rawJSONString renders a JSON value as a trimmed string, tolerating both string and
