@@ -64,7 +64,9 @@ func New(log *slog.Logger, auth Authenticate) func(next http.Handler) http.Handl
 			}
 			token := ""
 			if strings.Contains(header, "Bearer") {
-				token = strings.Split(header, " ")[1]
+				if _, after, ok := strings.Cut(header, " "); ok {
+					token = strings.TrimSpace(after)
+				}
 			}
 			if len(token) == 0 {
 				reject(slog.LevelWarn, "token not found", "Token not found")
