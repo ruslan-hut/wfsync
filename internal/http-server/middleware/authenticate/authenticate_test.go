@@ -20,8 +20,13 @@ func (f fakeAuth) AuthenticateByToken(token string) (*entity.User, error) {
 	if u, ok := f[token]; ok {
 		return u, nil
 	}
-	return nil, errors.New("token not found")
+	if token == storeErrToken {
+		return nil, errors.New("mongodb find: connection refused")
+	}
+	return nil, nil
 }
+
+const storeErrToken = "store-error-token-123456"
 
 func TestNewLogging(t *testing.T) {
 	const goodToken = "good-token-1234567890abcdef"
@@ -63,6 +68,15 @@ func TestNewLogging(t *testing.T) {
 			wantMod:    "middleware.authenticate",
 			wantLevel:  "WARN",
 			wantReason: "token not found",
+		},
+		{
+			name:       "token store error",
+			header:     "Bearer " + storeErrToken,
+			wantStatus: http.StatusUnauthorized,
+			wantMsg:    "unauthorized",
+			wantMod:    "middleware.authenticate",
+			wantLevel:  "WARN",
+			wantReason: "token not found in store",
 		},
 		{
 			name:       "unknown token",

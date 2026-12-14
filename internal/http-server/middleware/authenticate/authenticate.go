@@ -84,6 +84,11 @@ func New(log *slog.Logger, auth Authenticate) func(next http.Handler) http.Handl
 				reject(slog.LevelWarn, "token not found in store", "Unauthorized: token not found", tokenAttr, sl.Err(err))
 				return
 			}
+			// The store answers an unknown token with no user and no error.
+			if user == nil {
+				reject(slog.LevelWarn, "token not found in store", "Unauthorized: token not found", tokenAttr)
+				return
+			}
 			ctx := cont.PutUser(r.Context(), user)
 
 			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
